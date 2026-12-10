@@ -228,4 +228,94 @@ contract TradingCalendarHookTest is ForgeTest {
         vm.expectRevert(TradingCalendarHook.RampTooLong.selector);
         hook.configure(other, cfg);
     }
+
+    // --- properties over every valid calendar ----------------------------------------------------------------------
+
+    /// @dev Builds any calendar `configure` accepts, from raw fuzz input, and fixes it on a fresh pool key.
+    function _anyCalendar(uint256 open, uint256 length, uint256 ramp, uint256 sessionFee, uint256 closedFee, uint8 mask)
+        private
+        returns (PoolId id, TradingCalendarHook.Config memory cfg)
+    {
+        open = bound(open, 0, 1 days - 1);
+        length = bound(length, 1, 1 days); // a full day is written as open == close
+        uint256 shorter = length < 1 days - length ? length : 1 days - length;
+        ramp = bound(ramp, 0, shorter / 2);
+        sessionFee = bound(sessionFee, 0, LPFeeLibrary.MAX_LP_FEE);
+        closedFee = bound(closedFee, sessionFee, LPFeeLibrary.MAX_LP_FEE);
+
+        cfg = TradingCalendarHook.Config({
+            openSecond: uint32(open),
+            closeSecond: uint32((open + length) % 1 days),
+            rampSeconds: uint32(ramp),
+            sessionFee: uint24(sessionFee),
+            closedFee: uint24(closedFee),
+            daysMask: mask
+        });
+        PoolKey memory other = poolKey;
+        other.tickSpacing = 10;
+        hook.configure(other, cfg);
+        id = other.toId();
+    }
+
+    /// @dev For every valid calendar and every instant, the fee stays between the two configured levels, and the same
+    /// instant a week later prices the same.
+    function testFuzz_anyCalendarStaysInsideItsFeesAndRepeatsWeekly(
+        uint256 open,
+        uint256 length,
+        uint256 ramp,
+        uint256 sessionFee,
+        uint256 closedFee,
+        uint8 mask,
+        uint256 timestamp
+    ) public {
+        mask = uint8(bound(mask, 1, 0x7F));
+        (PoolId id, TradingCalendarHook.Config memory cfg) =
+            _anyCalendar(open, length, ramp, sessionFee, closedFee, mask);
+        timestamp = bound(timestamp, MONDAY_MIDNIGHT, MONDAY_MIDNIGHT + 365 days);
+
+        (uint24 fee, bool inSession) = hook.feeAt(id, timestamp);
+        assertGe(fee, cfg.sessionFee, "below the session fee");
+        assertLe(fee, cfg.closedFee, "above the closed fee");
+        if (!hook.isTradingDay(id, timestamp)) assertEq(fee, cfg.closedFee, "a day off the mask is not closed");
+
+        (uint24 nextWeek, bool nextWeekInSession) = hook.feeAt(id, timestamp + 7 days);
+        assertEq(nextWeek, fee, "the same instant a week later priced differently");
+        assertEq(nextWeekInSession, inSession, "and disagreed about the session");
+    }
+
+    /// @dev The property the hook exists for, on any calendar that trades every day: one second never moves the fee by
+    /// more than one second's share of the ramp. Instants are drawn around the open and the close, where the ramps are,
+    /// as well as anywhere in the day.
+    function testFuzz_anyEverydayCalendarHasNoCliff(
+        uint256 open,
+        uint256 length,
+        uint256 ramp,
+        uint256 sessionFee,
+        uint256 closedFee,
+        uint256 day,
+        uint256 where,
+        uint256 offset
+    ) public {
+        (PoolId id, TradingCalendarHook.Config memory cfg) =
+            _anyCalendar(open, length, ramp, sessionFee, closedFee, 0x7F);
+        vm.assume(cfg.rampSeconds > 0);
+
+        uint256 dayStart = MONDAY_MIDNIGHT + bound(day, 1, 60) * 1 days;
+        uint256 t;
+        where = where % 3;
+        if (where == 2) {
+            t = dayStart + bound(offset, 0, 1 days);
+        } else {
+            uint256 anchor = dayStart + (where == 0 ? cfg.openSecond : cfg.closeSecond);
+            uint256 span = uint256(cfg.rampSeconds) + 1;
+            t = anchor - span + bound(offset, 0, 2 * span);
+        }
+
+        (uint24 before,) = hook.feeAt(id, t);
+        (uint24 afterOneSecond,) = hook.feeAt(id, t + 1);
+        uint256 spread = cfg.closedFee - cfg.sessionFee;
+        uint256 maxStep = (spread + cfg.rampSeconds - 1) / cfg.rampSeconds;
+        uint256 step = afterOneSecond > before ? afterOneSecond - before : before - afterOneSecond;
+        assertLe(step, maxStep, "the fee jumped by more than a second of ramp");
+    }
 }
