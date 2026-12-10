@@ -194,4 +194,38 @@ contract TradingCalendarHookTest is ForgeTest {
         assertGe(fee, SESSION_FEE);
         assertLe(fee, CLOSED_FEE);
     }
+
+    /// @dev The contract's own notes say a 24-hour session on all seven days is "always in session", which is the way
+    /// to switch the calendar off. A session whose open and close are the same second has to mean the whole day: it
+    /// used to be read as zero seconds long, so such a pool charged `closedFee` at every instant.
+    function test_equalOpenAndClose_isAFullDaySessionOnTradingDays() public {
+        PoolKey memory other = poolKey;
+        other.tickSpacing = 30;
+        TradingCalendarHook.Config memory cfg = _config();
+        cfg.openSecond = 0;
+        cfg.closeSecond = 0;
+        cfg.rampSeconds = 0;
+        cfg.daysMask = 0x7F;
+        hook.configure(other, cfg);
+        manager.initialize(other, SQRT_PRICE_1_1);
+
+        PoolId id = other.toId();
+        for (uint256 t = 0; t < 7 days; t += 5 hours + 7 minutes) {
+            (uint24 fee, bool inSession) = hook.feeAt(id, MONDAY_MIDNIGHT + t);
+            assertEq(fee, SESSION_FEE, "a full-day session charges the session fee");
+            assertTrue(inSession);
+        }
+    }
+
+    /// @dev A full-day session has no break to ramp into, so a ramp is refused instead of being ignored.
+    function test_equalOpenAndClose_rejectsARamp() public {
+        PoolKey memory other = poolKey;
+        other.tickSpacing = 30;
+        TradingCalendarHook.Config memory cfg = _config();
+        cfg.openSecond = 9 hours;
+        cfg.closeSecond = 9 hours;
+        cfg.daysMask = 0x7F;
+        vm.expectRevert(TradingCalendarHook.RampTooLong.selector);
+        hook.configure(other, cfg);
+    }
 }

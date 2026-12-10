@@ -38,7 +38,8 @@ import {FeeMath} from "../libraries/FeeMath.sol";
  *
  * Sessions are expressed in UTC seconds-of-day and may wrap midnight (`open > close` describes an overnight session).
  * `daysMask` selects the days of the week the session runs, bit 0 being Monday. A pool with `daysMask` covering all
- * seven days and a 24-hour session is always in session, which is a valid way to disable the calendar.
+ * seven days and a 24-hour session (`openSecond == closeSecond`) is always in session, which is a valid way to
+ * disable the calendar.
  *
  * Prior art: "New York Trading Hours" and "Trading Hours" hooks revert outside a window. Continuous fee ramps around
  * scheduled events appear in the `UniCast` design for known catalysts. Expressing a *recurring weekly calendar* as a
@@ -62,6 +63,7 @@ contract TradingCalendarHook is ForgeFeeHook, PoolConfigurable {
         /// @notice Session open, in seconds after UTC midnight. Must be < 86400.
         uint32 openSecond;
         /// @notice Session close, in seconds after UTC midnight. Must be < 86400. May be less than `openSecond`.
+        /// Equal to `openSecond` means a 24-hour session.
         uint32 closeSecond;
         /// @notice Length of the linear ramp on each side of a boundary, in seconds.
         uint32 rampSeconds;
@@ -112,11 +114,9 @@ contract TradingCalendarHook is ForgeFeeHook, PoolConfigurable {
         FeeMath.requireValid(cfg.closedFee);
         // Both ramps must fit inside the shorter of the session and the break, or the fee surface would be
         // discontinuous at a boundary and the "no cliff" property this hook exists for would not hold.
-        uint32 sessionLength = cfg.openSecond <= cfg.closeSecond
-            ? cfg.closeSecond - cfg.openSecond
-            : DAY - cfg.openSecond + cfg.closeSecond;
+        uint32 sessionLength = _sessionLength(cfg.openSecond, cfg.closeSecond);
         uint32 breakLength = DAY - sessionLength;
-        if (sessionLength != 0 && (uint256(cfg.rampSeconds) * 2 > sessionLength || uint256(cfg.rampSeconds) * 2 > breakLength)) {
+        if (uint256(cfg.rampSeconds) * 2 > sessionLength || uint256(cfg.rampSeconds) * 2 > breakLength) {
             revert RampTooLong();
         }
 
@@ -148,7 +148,7 @@ contract TradingCalendarHook is ForgeFeeHook, PoolConfigurable {
         uint32 sinceOpen = _forwardDistance(cfg.openSecond, sod);
         uint32 untilClose = _forwardDistance(sod, cfg.closeSecond);
 
-        uint32 sessionLength = _forwardDistance(cfg.openSecond, cfg.closeSecond);
+        uint32 sessionLength = _sessionLength(cfg.openSecond, cfg.closeSecond);
         inSession = sinceOpen < sessionLength;
 
         uint24 spread = cfg.closedFee - cfg.sessionFee;
@@ -176,6 +176,12 @@ contract TradingCalendarHook is ForgeFeeHook, PoolConfigurable {
     /// @notice The fee this pool would charge a swap landing right now.
     function quoteFee(PoolId id) external view returns (uint24 fee) {
         (fee,) = feeAt(id, block.timestamp);
+    }
+
+    /// @dev Length of the session in seconds. An open and a close on the same second describe the whole day, which is
+    /// how a 24-hour session (the calendar switched off) is written, not a session of zero length.
+    function _sessionLength(uint32 open, uint32 close) private pure returns (uint32) {
+        return open == close ? DAY : _forwardDistance(open, close);
     }
 
     /// @dev Seconds from `from` to `to` on a circular day.
