@@ -2,6 +2,8 @@
 
 ## From Solidity
 
+The hook is constructed with the chain's `PoolManager` (`new TradingCalendarHook{salt: salt}(poolManager)`), at an address carrying the `0x1080` bits, and the pool key's `fee` must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`.
+
 ```solidity
 import {TradingCalendarHook} from "trading-calendar/src/hooks/TradingCalendarHook.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
@@ -15,11 +17,13 @@ PoolKey memory key = PoolKey({
     hooks: IHooks(address(hook))
 });
 
-hook.configure(key, TradingCalendarHook.Config({ /* see the README */ }));
+hook.configure(key, TradingCalendarHook.Config({openSecond: 13 hours + 30 minutes, closeSecond: 20 hours, rampSeconds: 30 minutes, sessionFee: 500, closedFee: 20_000, daysMask: 0x1F}));
 poolManager.initialize(key, startingSqrtPriceX96);
 ```
 
 ## From TypeScript
+
+`@hookforge/sdk` is not published to npm. Build it from a clone of [HookForge](https://github.com/nirholas/hookforge) (`npm run build -w @hookforge/registry -w @hookforge/sdk`).
 
 ```ts
 import {getHook, hookAddress, poolKeyFor, poolId} from "@hookforge/sdk";
@@ -56,6 +60,7 @@ permissionsOf(address);
 
 - **The pool must be initialized with the dynamic-fee flag.** The hook reverts at `afterInitialize` otherwise. This is the single most common integration failure.
 - **Configure before you initialize.** The parameters are fixed for the pool's lifetime, and a pool the hook was never configured for cannot be created at all.
+- **Configure and initialize in one transaction.** Until the pool exists, anyone can call `configure` again for the same key and replace the terms.
 - **Anyone can configure a key that has no pool yet.** If someone front-runs your configuration with terms you did not want, pick a different `tickSpacing` and configure that instead. It is a different pool id and it costs them their gas.
 - **Deterministic addresses are not deployments.** An address published before a deploy is where the hook *will* be. There is no code at it until the deploy runs.
 

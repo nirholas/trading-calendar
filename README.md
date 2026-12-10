@@ -1,18 +1,36 @@
 # TradingCalendar
 
-<!-- three.ws:badges -->
-[![GitHub stars](https://img.shields.io/github/stars/nirholas/trading-calendar?style=flat&logo=github)](https://github.com/nirholas/trading-calendar/stargazers) [![License](https://img.shields.io/github/license/nirholas/trading-calendar?style=flat)](https://github.com/nirholas/trading-calendar/blob/HEAD/LICENSE) [![Last commit](https://img.shields.io/github/last-commit/nirholas/trading-calendar?style=flat)](https://github.com/nirholas/trading-calendar/commits) [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat)](https://github.com/nirholas/trading-calendar/pulls) [![AI agent friendly](https://img.shields.io/badge/AI%20agents-AGENTS.md%20%2B%20llms.txt-6d5dfc?style=flat)](https://github.com/nirholas/trading-calendar/blob/HEAD/AGENTS.md)
-<!-- /three.ws:badges -->
+TradingCalendar is a Uniswap v4 dynamic-fee hook that gives a pool a weekly trading session in UTC: swaps pay a low sessionFee inside the session and a higher closedFee outside it, with a linear ramp between the two, and no swap is ever reverted.
 
-
-**Gives a pool a trading session, and closes it by raising the price of immediacy rather than by reverting.**
-
-A production Uniswap v4 hook. It prices every swap by overriding the pool's LP fee, so the value it captures is paid to in-range liquidity and never to the hook. No owner, no pause switch, no upgrade path.
+**Unaudited.** No third party has reviewed this code. This repository publishes no deployed address: the deterministic addresses in `hook.json` have no code at them, so you mine a salt and deploy your own copy.
 
 - **Site:** https://trading-calendar-6bp.pages.dev
 - **Catalogue:** https://hookforge.pages.dev
 - **Contract:** [`src/hooks/TradingCalendarHook.sol`](src/hooks/TradingCalendarHook.sol)
 - **Licence:** Apache-2.0
+
+## What it does
+
+| | |
+| --- | --- |
+| Callbacks | `afterInitialize`, `beforeSwap` (2 of 14) |
+| Address mask | `0x1080` (`AFTER_INITIALIZE` 1<<12, `BEFORE_SWAP` 1<<7) |
+| Fee | Dynamic, from the calendar and `block.timestamp` only. `sessionFee` mid-session, `closedFee` when closed, a linear ramp between them. The pool must be created with `LPFeeLibrary.DYNAMIC_FEE_FLAG`. |
+| Where the fee goes | To in-range liquidity providers. It is an LP fee override: the hook takes none and no return-delta flag is set. |
+| Calendar | One session per pool: an open and a close in UTC seconds after midnight (an overnight session is allowed) on the weekdays in `daysMask`. |
+| Funds | None held. No per-swap state, only each pool's six parameters. |
+| Pools served | Any number. Each pool key has its own calendar. |
+| Admin | None. No owner, no pause, no upgrade path. |
+
+## What it does not do
+
+- It does not close the pool. A swap outside the session still executes, at up to `closedFee`. Nothing reverts.
+- It does not know about holidays, half days or daylight-saving changes: the calendar is a fixed weekly pattern in UTC.
+- It does not follow a session across midnight into the next day's mask. The weekday is the UTC day of the swap's own timestamp, not the day the session opened. With `daysMask` Monday to Friday and a 22:00 to 06:00 session, the fee jumps from the session level to `closedFee` at 00:00 on Saturday, and early Monday morning counts as in session with no Sunday evening. Likewise, if the ramp before an open crosses midnight and the previous day is not a trading day, the fee jumps at 00:00. The no-cliff property holds inside a run of trading days.
+- It does not read a price, an oracle or the reference market. It only reads the clock.
+- It does not take any of the fee for itself.
+- It does not allow the calendar to change once the pool exists.
+- It does not work on a static-fee pool: initialization is rejected with `NotDynamicFee`.
 
 ## How it works
 
@@ -20,13 +38,15 @@ Some assets should not be quoted around the clock at the same spread. A pool who
 
 Reverting is the wrong instrument. A pool that reverts is a pool that every router, aggregator and quoting service must special case; it fails after the user has signed; it strands liquidity providers who wanted to exit; and it converts a pricing problem into a liveness problem. Worse, it does not stop informed flow at all, it just moves it to the first second after the open, where it hits the same liquidity at the same stale price.
 
-This hook keeps the pool open and quotable at every instant and expresses the session in the fee instead: - Inside the session, swaps pay `sessionFee`. - Outside it, swaps pay `closedFee`, which is meant to be punitive rather than prohibitive. - Across `rampSeconds` on either side of each boundary the fee moves linearly between the two, so the open and the close are gradients rather than cliffs and there is no single block worth racing to.
+This hook keeps the pool open and quotable at every instant and expresses the session in the fee instead:
+
+- Inside the session, swaps pay `sessionFee`.
+- Outside it, swaps pay `closedFee`, which is meant to be punitive rather than prohibitive.
+- The fee falls linearly from `closedFee` to `sessionFee` over the `rampSeconds` before the open, and rises linearly back to `closedFee` over the `rampSeconds` before the close. The open and the close are gradients rather than cliffs, so there is no single block worth racing to.
 
 The ramp is the part that matters. A cliff at the open creates a race: the first swap after the boundary captures the whole overnight gap at the session spread. A ramp means the trader who wants that gap must choose between paying for it early and waiting for a lower fee while the price moves against them, which is precisely the tradeoff that makes the gap get closed gradually and by more than one participant.
 
-Sessions are expressed in UTC seconds-of-day and may wrap midnight (`open > close` describes an overnight session). `daysMask` selects the days of the week the session runs, bit 0 being Monday. A pool with `daysMask` covering all seven days and a 24-hour session is always in session, which is a valid way to disable the calendar.
-
-Prior art: "New York Trading Hours" and "Trading Hours" hooks revert outside a window. Continuous fee ramps around scheduled events appear in the `UniCast` design for known catalysts. Expressing a *recurring weekly calendar* as a continuous fee surface, with no revert path and no oracle, is the contribution here.
+Sessions are expressed in UTC seconds-of-day and may wrap midnight (`openSecond > closeSecond` describes an overnight session). `daysMask` selects the days of the week the session runs, bit 0 being Monday. A pool with `daysMask` covering all seven days and a 24-hour session (`openSecond == closeSecond`, `rampSeconds` 0) is always in session, which is a valid way to disable the calendar.
 
 ## Prior art
 
@@ -38,36 +58,40 @@ The calendar is a fixed weekly pattern in UTC. It does not know about holidays, 
 
 ## Using it
 
-Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you.
+The constructor takes one argument, the chain's Uniswap v4 `PoolManager`. The address must carry the `0x1080` permission bits, so it is deployed with a mined CREATE2 salt (`script/Deploy.s.sol` mines it and resolves the `PoolManager` from the chain id).
+
+Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Call `configure` for a pool key whose pool does not exist yet, then initialize. Once the pool exists the calendar is final. Until then anyone can call `configure` again for the same key and replace it, so configure and initialize in one transaction (or read `configOf` right before you initialize).
 
 ```solidity
+TradingCalendarHook hook = new TradingCalendarHook{salt: salt}(poolManager);
+
 hook.configure(
-    key,
+    key, // key.fee must be LPFeeLibrary.DYNAMIC_FEE_FLAG and key.hooks the hook
     TradingCalendarHook.Config({
-        openSecond: /* uint32 */ 0,
-        closeSecond: /* uint32 */ 0,
-        rampSeconds: /* uint32 */ 0,
-        sessionFee: /* uint24 */ 0,
-        closedFee: /* uint24 */ 0,
-        daysMask: /* uint8 */ 0
+        openSecond: 13 hours + 30 minutes, // 13:30 UTC
+        closeSecond: 20 hours,             // 20:00 UTC
+        rampSeconds: 30 minutes,
+        sessionFee: 500,                   // 0.05% in session
+        closedFee: 20_000,                 // 2% when closed
+        daysMask: 0x1F                     // Monday to Friday
     })
 );
 
 poolManager.initialize(key, startingSqrtPriceX96);
 ```
 
-The pool's `fee` field must be `LPFeeLibrary.DYNAMIC_FEE_FLAG`. The hook rejects a pool initialized without it.
+That calendar is 09:30 to 16:00 in New York while New York is on daylight saving time. It does not move when the clocks change. With those terms a swap pays 2% until 13:00 UTC, 1.025% (halfway) at 13:15, 0.05% from 13:30 until 19:30, and rises back to 2% by 20:00. Read the fee at any time with `feeAt(id, timestamp)` (it also returns whether the session is fully open), the live fee with `quoteFee(id)`, and the weekday rule with `isTradingDay(id, timestamp)`. Each swap emits `SessionPriced`.
 
 ### Parameters
 
 | Parameter | Type | Units |
 | --- | --- | --- |
-| `openSecond` | `uint32` |  |
-| `closeSecond` | `uint32` |  |
-| `rampSeconds` | `uint32` | seconds |
+| `openSecond` | `uint32` | seconds after UTC midnight, below 86,400 |
+| `closeSecond` | `uint32` | seconds after UTC midnight, below 86,400. Below `openSecond` means an overnight session, equal means the whole day |
+| `rampSeconds` | `uint32` | seconds. Twice the ramp must fit in both the session and the break, or `configure` reverts with `RampTooLong` |
 | `sessionFee` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `closedFee` | `uint24` | hundredths of a bip (`3000` = 0.30%) |
-| `daysMask` | `uint8` | bitmask |
+| `closedFee` | `uint24` | hundredths of a bip. At least `sessionFee` and at most 1,000,000 |
+| `daysMask` | `uint8` | bit 0 Monday to bit 6 Sunday. 1 to 127 |
 
 ## What it reverts with
 
@@ -113,7 +137,7 @@ forge build
 forge test
 ```
 
-Foundry 1.7 or newer, Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
+Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage). The tests were run with Foundry 1.10.1.
 
 ## Deploy
 
@@ -129,34 +153,54 @@ Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain
 
 ## Status
 
-**Unaudited.** Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
+**Unaudited.** The hook extends OpenZeppelin's `BaseHook` from the `uniswap-hooks` library and is tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
 
 Not affiliated with Uniswap Labs.
 
-## Star History
+## FAQ
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/trading-calendar&type=Date)](https://www.star-history.com/#nirholas/trading-calendar&Date)
+### What is TradingCalendar?
+
+A Uniswap v4 hook (`TradingCalendarHook`) that overrides the pool's LP fee on every swap with a value taken from a weekly calendar. It is for pools whose reference market is only open part of the day, so the pool charges more for immediacy when the market is shut.
+
+### Why not just revert outside the session?
+
+A reverting pool has to be special-cased by every router, fails after the user has signed, strands liquidity providers who want out, and still lets informed flow in at the first second of the open. Here the pool stays open and the closed hours are only expensive.
+
+### How is the fee computed?
+
+On a trading day, the hook looks at the second of the UTC day. From the open to `rampSeconds` before the close the fee is `sessionFee`. It then rises linearly to `closedFee` at the close and stays there until `rampSeconds` before the next open, when it falls linearly back to `sessionFee`. On a day that is not in `daysMask` the fee is `closedFee`. With `rampSeconds` of 0 the fee switches in one step.
+
+### Can I run a pool 24/7 with it?
+
+Yes: set `openSecond` equal to `closeSecond`, `daysMask` to `0x7F` and `rampSeconds` to 0. Every second is then in session and every swap pays `sessionFee`. A full-day session cannot have a ramp, because there is no break to ramp into.
+
+### Does it handle holidays and daylight saving time?
+
+No. The calendar is a fixed weekly pattern in UTC. A pool that tracks a market with an irregular schedule has to choose a session that is right most weeks and accept it is wrong on the exceptions.
+
+### What happens with an overnight session and a weekday mask?
+
+The weekday is the UTC day of the swap's timestamp. A session from 22:00 to 06:00 on Monday to Friday therefore stops being in session at 00:00 on Saturday, and the fee jumps to `closedFee` there. See "What it does not do" above, and test the calendar you plan to use by calling `feeAt` across the week.
+
+### Does the hook keep any of the fee?
+
+No. The override sets the pool's LP fee, which is paid to in-range liquidity. The hook sets no return-delta flag and holds no tokens.
+
+### Can the calendar change after the pool exists?
+
+No. `configure` reverts with `PoolAlreadyInitialized` once the pool exists. Before that it has no one-shot guard, so anyone can call it again for the same key and overwrite the calendar: configure and initialize in one transaction.
+
+### Which permission bits does it need, and is it deployed or audited?
+
+`afterInitialize` and `beforeSwap`: mask `0x1080`. It is unaudited and this repository lists no live deployment. `forge test` runs 15 tests (one is a fuzz test that the fee stays within bounds), and `script/Deploy.s.sol` takes only the `PoolManager` for the current chain.
 
 <!-- three.ws:growth -->
-## Support the project
-
-If trading-calendar saves you time, **[star it on GitHub](https://github.com/nirholas/trading-calendar)**. Stars are how other developers and AI agents find the repositories worth trusting, and they cost you one click.
-
-Know someone who would use it? [Post on X](https://twitter.com/intent/tweet?text=trading-calendar%3A%20Gives%20a%20pool%20a%20trading%20session%2C%20and%20closes%20it%20by%20raising%20the%20price%20of%20immediacy%20rather%20than%20by&url=https%3A%2F%2Fgithub.com%2Fnirholas%2Ftrading-calendar) · [Share on Bluesky](https://bsky.app/intent/compose?text=trading-calendar%3A%20Gives%20a%20pool%20a%20trading%20session%2C%20and%20closes%20it%20by%20raising%20the%20price%20of%20immediacy%20rather%20than%20by%20https%3A%2F%2Fgithub.com%2Fnirholas%2Ftrading-calendar) · [Share on LinkedIn](https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Ftrading-calendar) · [Submit to Hacker News](https://news.ycombinator.com/submitlink?u=https%3A%2F%2Fgithub.com%2Fnirholas%2Ftrading-calendar&t=trading-calendar%3A%20Gives%20a%20pool%20a%20trading%20session%2C%20and%20closes%20it%20by%20raising%20the%20price%20of%20immediacy%20rather%20than%20by) · [Share on Reddit](https://www.reddit.com/submit?url=https%3A%2F%2Fgithub.com%2Fnirholas%2Ftrading-calendar&title=trading-calendar%3A%20Gives%20a%20pool%20a%20trading%20session%2C%20and%20closes%20it%20by%20raising%20the%20price%20of%20immediacy%20rather%20than%20by)
-
-## Built for AI agents too
-
-Coding agents and LLM tooling can read this repo directly: [AGENTS.md](./AGENTS.md), [llms.txt](./llms.txt), [llms-full.txt](./llms-full.txt). Point an agent at `https://github.com/nirholas/trading-calendar` and it has the context it needs.
-
 ## More from the same author
 
 - [All repositories by nirholas](https://github.com/nirholas/nirholas#readme): the full catalog, grouped by topic
 - [three.ws](https://three.ws): the platform for 3D AI agents with Solana wallets, a skill marketplace and x402 payments
 - Questions or ideas: [open an issue](https://github.com/nirholas/trading-calendar/issues) or [start a discussion](https://github.com/nirholas/trading-calendar/discussions)
-
-## Contributors
-
-[![Contributors](https://contrib.rocks/image?repo=nirholas/trading-calendar)](https://github.com/nirholas/trading-calendar/graphs/contributors)
 
 <!-- /three.ws:growth -->
 

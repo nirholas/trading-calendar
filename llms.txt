@@ -1,12 +1,13 @@
 # trading-calendar
 
-> Gives a pool a trading session, and closes it by raising the price of immediacy rather than by reverting.
+> TradingCalendar is a Uniswap v4 dynamic-fee hook that gives a pool a weekly trading session in UTC: swaps pay a low sessionFee inside the session and a higher closedFee outside it, with a linear ramp between the two, and no swap is ever reverted.
 
 trading-calendar is an open-source repository by nirholas, part of the three.ws ecosystem.
 
 ## Docs
 
 - [README](https://github.com/nirholas/trading-calendar/blob/HEAD/README.md): install, usage and reference
+- [FAQ](https://github.com/nirholas/trading-calendar/blob/HEAD/README.md#faq)
 - [How it works](https://github.com/nirholas/trading-calendar/blob/HEAD/README.md#how-it-works)
 - [Prior art](https://github.com/nirholas/trading-calendar/blob/HEAD/README.md#prior-art)
 - [Where it does not help](https://github.com/nirholas/trading-calendar/blob/HEAD/README.md#where-it-does-not-help)

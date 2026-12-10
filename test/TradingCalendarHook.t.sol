@@ -17,8 +17,8 @@ contract TradingCalendarHookTest is ForgeTest {
     PoolKey internal poolKey;
     PoolId internal poolId;
 
-    uint32 internal constant OPEN = 13 hours + 30 minutes; // 09:30 New York in UTC (winter)
-    uint32 internal constant CLOSE = 20 hours; // 16:00 New York in UTC (winter)
+    uint32 internal constant OPEN = 13 hours + 30 minutes; // 09:30 New York in UTC (daylight saving time)
+    uint32 internal constant CLOSE = 20 hours; // 16:00 New York in UTC (daylight saving time)
     uint32 internal constant RAMP = 30 minutes;
     uint24 internal constant SESSION_FEE = 500; // 0.05%
     uint24 internal constant CLOSED_FEE = 20_000; // 2%
